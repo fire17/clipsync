@@ -1,0 +1,37 @@
+name: test
+
+# Separate from build.yml on purpose: tests and lint never block or slow the APK build.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: true
+      - name: Unit tests
+        run: ./gradlew :clipsync:testDebugUnitTest --no-daemon --build-cache
+      - name: Lint
+        continue-on-error: true
+        run: ./gradlew :clipsync:lintDebug --no-daemon --build-cache
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports
+          path: clipsync/build/reports
+          if-no-files-found: ignore

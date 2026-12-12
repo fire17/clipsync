@@ -1,0 +1,21 @@
+# build output
+build/
+out/
+.gradle/
+.kotlin/
+local.properties
+*.iml
+.idea/
+.DS_Store
+# signing material: NEVER commit (CI decodes it from secrets; the Mac copy lives in ../keystore)
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+keystore/
+signing/
+secrets.env
+*.env
+*.apk
+*.aab

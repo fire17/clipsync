@@ -1,0 +1,59 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Decode signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.CLIPSYNC_KS_B64 }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/clipsync.jks"
+          echo "CLIPSYNC_KS_PATH=$RUNNER_TEMP/clipsync.jks" >> "$GITHUB_ENV"
+
+      # Build only. No tests, no lint (those live in test.yml).
+      - name: Assemble release
+        env:
+          CLIPSYNC_KS_PASS: ${{ secrets.CLIPSYNC_KS_PASS }}
+          CLIPSYNC_KEY_ALIAS: ${{ secrets.CLIPSYNC_KEY_ALIAS }}
+          CLIPSYNC_KEY_PASS: ${{ secrets.CLIPSYNC_KEY_PASS }}
+        run: ./gradlew :clipsync:assembleRelease --no-daemon --build-cache --configuration-cache
+
+      - name: Check APK is signed
+        run: |
+          APK=clipsync/build/outputs/apk/release/clipsync-release.apk
+          test -f "$APK" || { echo "::error::signed APK missing (is signing configured?)"; ls -R clipsync/build/outputs/apk; exit 1; }
+          cp "$APK" "clipsync-${{ github.run_number }}.apk"
+          sha256sum "clipsync-${{ github.run_number }}.apk" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clipsync-apk
+          path: clipsync-${{ github.run_number }}.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Clean up key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/clipsync.jks"
