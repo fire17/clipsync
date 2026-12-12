@@ -43,9 +43,24 @@ object Wire {
         return out
     }
 
-    /** Reads one frame through [readExact]. A zero length is an empty frame (ignored upstream). */
-    suspend fun readFrame(readExact: suspend (Int) -> ByteArray): ByteArray {
+    /**
+     * Reads one frame through [readExact]. A zero length is an empty frame (ignored upstream).
+     * The body is read in pieces of at most [slice] bytes so the caller can see progress on a big frame.
+     */
+    suspend fun readFrame(readExact: suspend (Int) -> ByteArray, slice: Int = Int.MAX_VALUE): ByteArray {
+        require(slice > 0) { "slice must be positive" }
         val n = lengthOf(readExact(4))
-        return if (n == 0) ByteArray(0) else readExact(n)
+        if (n == 0) return ByteArray(0)
+        if (n <= slice) return readExact(n)
+        val out = ByteArray(n)
+        var off = 0
+        while (off < n) {
+            val want = minOf(slice, n - off)
+            val part = readExact(want)
+            check(part.size == want) { "short read: ${part.size} of $want" }
+            System.arraycopy(part, 0, out, off, want)
+            off += want
+        }
+        return out
     }
 }
