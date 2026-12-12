@@ -6,7 +6,6 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.ClipData
-import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -15,7 +14,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import dev.fire17.clipsync.link.Link
-import dev.fire17.clipsync.proto.Inbound
 import dev.fire17.clipsync.shizuku.ShizukuClient
 import dev.fire17.clipsync.shots.ShotWatch
 import dev.fire17.clipsync.ui.InboundImageProvider
@@ -77,8 +75,7 @@ class SyncService : Service() {
         running = true
         Link.onStateChanged = { main.removeCallbacks(repaint); main.postDelayed(repaint, 300) }
         Link.onRemoteText = { t -> main.post { applyText(t) } }
-        // The file is written on the link's IO thread (up to 8 MiB, never on main); the clipboard set is posted.
-        Link.onRemoteImage = { b, fmt, sha -> stageImage(b, fmt, sha)?.let { (uri, mime) -> main.post { applyImage(uri, mime) } } }
+        Link.onRemoteImage = { b, fmt, sha -> main.post { applyImage(b, fmt, sha) } }
         Link.arm()
         applyToggles()
         AppLog.log("svc", "running")
@@ -114,42 +111,24 @@ class SyncService : Service() {
 
     // ---------- Mac → phone clipboard (toggle "apply Mac clips", default ON) ----------
 
-    // Writes go through the APP's own ClipboardManager (never Shizuku: the shell UserService is read-only).
-    // Android 10+ restricts background clipboard READS only; setPrimaryClip from this foreground service
-    // works without focus. Link recorded the hash as applied BEFORE calling us (Link.applied + lastClipHash),
-    // so the Shizuku listener's echo of our own write is never sent back to the Mac.
-
     private fun applyText(t: String) {
+        // Link already recorded clipKey(t) as synced BEFORE calling us, so the Shizuku listener's
+        // echo of this write is deduped and never bounces back to the Mac.
         runCatching {
             val cm = getSystemService(ClipboardManager::class.java)
-            cm.setPrimaryClip(ClipData.newPlainText("Mac", t))   // MIMETYPE_TEXT_PLAIN, plain text
+            cm.setPrimaryClip(ClipData.newPlainText("Mac", t))
         }.onFailure { AppLog.log("svc", "apply text failed: ${it.javaClass.simpleName}") }
     }
 
-    /** Writes the image atomically (tmp + rename) and prunes old ones. Returns (uri, mime) or null. */
-    private fun stageImage(bytes: ByteArray, fmt: String, sha: String): Pair<android.net.Uri, String>? {
-        val name = Inbound.fileName(sha, fmt) ?: return null
-        val mime = Inbound.mimeOf(fmt) ?: return null
-        return runCatching {
-            val dir = InboundImageProvider.dir(this)
-            val f = File(dir, name)
-            if (!f.isFile || f.length() != bytes.size.toLong()) {
-                val tmp = File(dir, "$name.tmp")
-                tmp.writeBytes(bytes)
-                if (!tmp.renameTo(f)) { tmp.delete(); error("rename failed") }
-            } else {
-                f.setLastModified(System.currentTimeMillis())   // re-sent image: newest again, so prune keeps it
-            }
-            InboundImageProvider.prune(this, protect = name)
-            InboundImageProvider.uriFor(this, name) to mime
-        }.onFailure { AppLog.log("svc", "stage image failed: ${it.javaClass.simpleName}") }.getOrNull()
-    }
-
-    private fun applyImage(uri: android.net.Uri, mime: String) {
+    private fun applyImage(bytes: ByteArray, fmt: String, sha: String) {
         runCatching {
-            // Explicit image MIME in the description (not text/uri-list), so paste targets offer image paste.
-            val clip = ClipData(ClipDescription("Mac image", arrayOf(mime)), ClipData.Item(uri))
-            getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+            val name = "$sha.$fmt"
+            val f = File(InboundImageProvider.dir(this), name)
+            if (!f.isFile || f.length() != bytes.size.toLong()) f.writeBytes(bytes)
+            InboundImageProvider.prune(this)
+            val uri = InboundImageProvider.uriFor(this, name)
+            val cm = getSystemService(ClipboardManager::class.java)
+            cm.setPrimaryClip(ClipData.newUri(contentResolver, "Mac image", uri))
         }.onFailure { AppLog.log("svc", "apply image failed: ${it.javaClass.simpleName}") }
     }
 

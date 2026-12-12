@@ -98,7 +98,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(20), dp(20), dp(28))
         }
-        col.addView(label("ClipSync ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})", 22f, true))
+        col.addView(label("ClipSync ${BuildConfig.VERSION_NAME}", 22f, true))
         col.addView(label("Phone clipboard + screenshots → your Mac over CC Voice Sync. No keyboard needed.", 13f))
 
         col.addView(label("Status", 17f, true))

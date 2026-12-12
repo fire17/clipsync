@@ -20,10 +20,6 @@ val hasSigning = !ksPath.isNullOrBlank() && !ksPass.isNullOrBlank()
 // Monotonic versionCode: the CI run number, so every build installs over the previous one.
 val runNumber: Int = providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.toIntOrNull() ?: 1
 
-// versionName is the human release, bumped BY HAND per release (it used to be "0.1.$runNumber", which tied the
-// release name to the CI counter: run #1 shipped as 0.1.1). The build number is versionCode (shown in the UI).
-val appVersionName = "0.1.2"
-
 android {
     namespace = "dev.fire17.clipsync"
     compileSdk = 35
@@ -38,7 +34,7 @@ android {
         minSdk = 30
         targetSdk = 35
         versionCode = runNumber
-        versionName = appVersionName
+        versionName = "0.1.$runNumber"
         // iroh-android ships a native lib; the phone (Fold 6) is arm64.
         ndk { abiFilters += "arm64-v8a" }
     }

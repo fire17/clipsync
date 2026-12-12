@@ -47,12 +47,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *  - pairing: QR → dial → {v,auth,who,app_version,app_version_code} → verify HMAC proof → pin node+name
  *    (the secret is never stored or logged), session continues on the same stream;
  *  - sessions: dial pinned node → openBi → hello → require ok:true within 10 s;
- *  - heartbeat both ways ({"type":"ping","t"} every 15 s, 20 s screen-off — Heartbeat.kt), answer EVERY Mac
- *    ping with the SAME t at once: the read loop never blocks on a write (PongSlot), pongs jump no queue
- *    but the single mutex (a frame in flight cannot be interrupted, see writeLocked);
- *  - 45 s no-frame watchdog (our own in-flight write is credited back, inbound bytes of a big frame count
- *    as life, a tick right after a process freeze never kills), reconnect ladder, no-network pause;
- *  - partial WakeLock only while a session is live or being (re)dialed (KeepAlive.kt);
+ *  - heartbeat both ways ({"type":"ping","t"} every 15 s, 60 s screen-off), answer pings with the SAME t;
+ *  - 45 s no-frame watchdog (our own in-flight write is credited back), reconnect ladder, no-network pause;
  *  - read loop ignores anything unknown (ota_offer, call_*, play_*, …);
  *  - one write mutex: header+body of a frame are contiguous on the wire;
  *  - dedup: lastClipHash (16 hex for text, 64 hex for images), advanced only after a successful
@@ -64,12 +60,11 @@ object Link {
     private const val K_PEER = "peer_node"
     private const val K_PEER_NAME = "peer_name"
 
-    private const val HEARTBEAT_MS = Heartbeat.PING_MS
-    private const val NO_FRAME_MS = Heartbeat.NO_FRAME_MS
-    /** Frames above this get a ping written right before them (same lock) so the Mac's 45 s clock is fresh. */
-    private const val BIG_FRAME_BYTES = 256 * 1024
-    /** Inbound bodies are read in slices of this size; each slice counts as life for our watchdog. */
-    private const val RX_SLICE = 256 * 1024
+    private const val HEARTBEAT_MS = 15_000L
+    private const val HEARTBEAT_IDLE_MS = 60_000L
+    private const val NO_FRAME_MS = 45_000L
+    private const val TICK_MS = 3_000L
+    private const val TICK_IDLE_MS = 12_000L
     private const val HELLO_MS = 10_000L
     private const val PAIR_DIAL_MS = 15_000L
     private const val PAIR_HANDSHAKE_MS = 20_000L
@@ -104,11 +99,6 @@ object Link {
     @Volatile private var sessionSince = 0L
     @Volatile private var lastSessionLifeMs = -1L
     @Volatile private var lastClipHash: String? = null
-    @Volatile private var lastRxAt = 0L          // last inbound bytes (also mid-frame)
-    @Volatile private var waitStart = 0L          // when the supervisor's last tick wait began
-    @Volatile private var thawGraceUsed = false
-    /** What we applied FROM the Mac: never sent back, even if lastClipHash moved on meanwhile. */
-    private val applied = EchoGuard()
 
     @Volatile private var netUp = true
     private var netCb: ConnectivityManager.NetworkCallback? = null
@@ -201,19 +191,7 @@ object Link {
     // ---------- framing ----------
 
     private suspend fun writeFrame(s: Session, payload: ByteArray) {
-        writeMutex.withLock {
-            // A frame is atomic on the wire: nothing (not even a pong) can go out while its body uploads,
-            // and the Mac only counts COMPLETE frames. Refresh the Mac's 45 s clock right before a big one.
-            if (payload.size > BIG_FRAME_BYTES) {
-                runCatching { writeLocked(s, json(Msg.ping(System.currentTimeMillis()))) }
-            }
-            val t0 = System.currentTimeMillis()
-            writeLocked(s, payload)
-            val ms = System.currentTimeMillis() - t0
-            if (payload.size > BIG_FRAME_BYTES && ms > 10_000L) {
-                AppLog.log(TAG, "slow upload: ${payload.size / 1024} KB took ${ms / 1000}s (Mac watchdog is 45 s)")
-            }
-        }
+        writeMutex.withLock { writeLocked(s, payload) }
     }
 
     /** Caller holds writeMutex. Credits our own write time back to the watchdog clock. */
@@ -233,9 +211,7 @@ object Link {
         }
     }
 
-    /** Bodies are read in [RX_SLICE] pieces: a slow multi-MB image from the Mac keeps the link alive. */
-    private suspend fun readFrame(s: Session): ByteArray =
-        Wire.readFrame({ n -> s.rx.readExact(n.toUInt()).also { lastRxAt = System.currentTimeMillis() } }, RX_SLICE)
+    private suspend fun readFrame(s: Session): ByteArray = Wire.readFrame { n -> s.rx.readExact(n.toUInt()) }
 
     private fun json(o: JSONObject): ByteArray = o.toString().toByteArray(Charsets.UTF_8)
 
@@ -243,22 +219,6 @@ object Link {
     private suspend fun pingNow(s: Session, now: Long): Boolean {
         if (!writeMutex.tryLock()) return false
         return try { writeLocked(s, json(Msg.ping(now))); true } catch (_: Throwable) { false } finally { writeMutex.unlock() }
-    }
-
-    /**
-     * Answer a Mac ping WITHOUT blocking the read loop. If a pong is already queued (a big frame holds the
-     * mutex), the newer t just replaces it: one pong goes out the instant the stream is free.
-     */
-    private fun queuePong(s: Session, slot: PongSlot, t: Any?) {
-        if (!slot.offer(t)) return
-        scope.launch {
-            writeMutex.withLock {
-                val pt = slot.take() ?: return@withLock
-                if (session !== s) return@withLock
-                runCatching { writeLocked(s, json(Msg.pong(pt))) }
-                    .onFailure { AppLog.log(TAG, "pong write failed: ${it.javaClass.simpleName}") }
-            }
-        }
     }
 
     // ---------- pairing ----------
@@ -295,7 +255,6 @@ object Link {
             val name = reply.optString("name", "computer")
             prefs!!.edit().putString(K_PEER, qr.node).putString(K_PEER_NAME, name).commit()
             lastClipHash = null
-            applied.clear()
             lastSessionLifeMs = -1L
             AppLog.log(TAG, "paired with $name (node ${qr.node.take(8)}…)")
             // Proven: swap in. The Mac continues on this same stream (no re-hello).
@@ -334,10 +293,8 @@ object Link {
     private fun adoptLocked(s: Session, name: String) {
         session = s
         lastFrameAt = System.currentTimeMillis()
-        lastRxAt = lastFrameAt
         sessionSince = lastFrameAt
         lastPingAt = 0L
-        KeepAlive.hold(appCtx, true)
         setState(State.CONNECTED, "connected as $name")
         startReadLoop(s)
     }
@@ -378,7 +335,6 @@ object Link {
     }
 
     private fun startReadLoop(s: Session) {
-        val pongs = PongSlot()
         scope.launch {
             try {
                 while (true) {
@@ -388,7 +344,7 @@ object Link {
                     val type = msg.optString("type", "")
                     if (type.isNotEmpty()) {
                         when (type) {
-                            "ping" -> queuePong(s, pongs, msg.opt("t"))   // never blocks this loop
+                            "ping" -> writeFrame(s, json(Msg.pong(msg.opt("t"))))
                             "clip_img" -> handleInboundImg(msg)
                             else -> {}   // pong, ota_offer, ota_*, call_*, play_*, unknown: ignore silently
                         }
@@ -396,7 +352,7 @@ object Link {
                     }
                     when (msg.optString("t", "")) {
                         "clip" -> handleInboundText(msg.optString("text", ""))
-                        "ping" -> scope.launch { runCatching { writeFrame(s, json(Msg.legacyPong())) } }
+                        "ping" -> writeFrame(s, json(Msg.legacyPong()))
                         else -> {}       // legacy pong, dict, unknown: ignore
                     }
                 }
@@ -410,7 +366,6 @@ object Link {
                 }
                 runCatching { s.conn.close() }
                 if (mine) {
-                    if (!linkWanted) KeepAlive.hold(appCtx, false)
                     AppLog.log(TAG, "link lost: ${t.javaClass.simpleName}: ${t.message?.take(100)}")
                     if (linkWanted && paired) setState(State.CONNECTING, "reconnecting — $peerName")
                     wake.trySend(Unit)
@@ -423,9 +378,7 @@ object Link {
         if (txt.length > Msg.MAX_CLIP_CHARS) { AppLog.log(TAG, "inbound clip over the text cap — ignored"); return }
         if (txt.isEmpty()) return
         // Already-synced: this is what stops it bouncing straight back out (protocol §6.2).
-        val h = Crypto.clipKey(txt)
-        applied.markApplied(h, System.currentTimeMillis())
-        lastClipHash = h
+        lastClipHash = Crypto.clipKey(txt)
         lastInbound = "text, ${txt.length} chars · ${now()}"
         if (Prefs.applyMac(appCtx ?: return)) runCatching { onRemoteText?.invoke(txt) }
     }
@@ -440,7 +393,6 @@ object Link {
         if (bytes.isEmpty() || bytes.size > ImgFmt.MAX_BYTES) return
         val real = Crypto.sha256Hex(bytes)
         if (real != declared) { AppLog.log(TAG, "inbound image sha mismatch — dropped"); return }
-        applied.markApplied(real, System.currentTimeMillis())
         lastClipHash = real
         lastInbound = "image $fmt, ${bytes.size / 1024} KB · ${now()}"
         if (Prefs.applyMac(appCtx ?: return)) runCatching { onRemoteImage?.invoke(bytes, fmt, real) }
@@ -479,7 +431,6 @@ object Link {
             closeEndpointDetached(retired)
         }
         stopNetWatch(); stopScreenWatch()
-        KeepAlive.hold(appCtx, false)
         if (paired) setState(State.PARKED, "paused — paired with $peerName")
     }
 
@@ -498,10 +449,7 @@ object Link {
                 var attempts = 0
                 var seenSince = 0L
                 while (linkGen.get() == gen && linkWanted && paired) {
-                    // CPU stays up while live and during the fast part of the redial ladder (~90 s), never longer.
-                    KeepAlive.hold(appCtx, session != null || attempts < Backoff.SLOW_AFTER)
                     if (!netUp) {
-                        KeepAlive.hold(appCtx, false)
                         setState(State.OFFLINE, "offline — no network")
                         withTimeoutOrNull(NET_WAIT_MS) { myWake.receive() }
                         netUp = currentNetUp()
@@ -531,26 +479,20 @@ object Link {
                     if (attempts > 0 && System.currentTimeMillis() - sessionSince >= HEARTBEAT_MS) attempts = 0
 
                     val now = System.currentTimeMillis()
-                    val tick = Heartbeat.tick(screenOn)
-                    val grace = Heartbeat.thawed(waitStart, now, tick) && !thawGraceUsed
-                    if (Heartbeat.pingDue(now, lastPingAt, screenOn) && pingNow(live, now)) lastPingAt = now
-                    val alive = maxOf(lastFrameAt, lastRxAt)
-                    val silent = now - alive > NO_FRAME_MS
-                    if (Heartbeat.shouldDrop(now, alive, writeSince, grace)) {
-                        AppLog.log(TAG, "watchdog: no frames for ${(now - alive) / 1000}s")
-                        waitStart = 0L; thawGraceUsed = false
+                    val hb = if (screenOn) HEARTBEAT_MS else HEARTBEAT_IDLE_MS
+                    if (now - lastPingAt >= hb && pingNow(live, now)) lastPingAt = now
+                    val inFlight = writeSince
+                    val writing = inFlight != 0L && now - inFlight < NO_FRAME_MS
+                    if (lastFrameAt > 0L && now - lastFrameAt > NO_FRAME_MS && !writing) {
+                        AppLog.log(TAG, "watchdog: no frames for ${(now - lastFrameAt) / 1000}s")
                         dropSession("watchdog")
                         continue
                     }
-                    if (grace && silent) AppLog.log(TAG, "thawed after ${(now - waitStart) / 1000}s — probing before the watchdog")
-                    thawGraceUsed = grace && silent
-                    waitStart = System.currentTimeMillis()
-                    withTimeoutOrNull(tick) { myWake.receive() }
+                    withTimeoutOrNull(if (screenOn) TICK_MS else TICK_IDLE_MS) { myWake.receive() }
                 }
             } finally {
                 if (linkGen.get() == gen) {
                     supervising = false
-                    KeepAlive.hold(appCtx, false)
                     stopNetWatch(); stopScreenWatch()
                 }
             }
@@ -591,7 +533,6 @@ object Link {
             clipMutex.withLock {
                 val h = Crypto.clipKey(text)
                 if (h == lastClipHash) return@withLock
-                if (applied.isEcho(h, System.currentTimeMillis())) { lastClipHash = h; return@withLock }   // our own Mac apply
                 val ok = try { sendFrame(json(Msg.clip(text))) } catch (_: Throwable) { false }
                 if (ok) {
                     lastClipHash = h
@@ -614,7 +555,6 @@ object Link {
             clipMutex.withLock {
                 val sha = Crypto.sha256Hex(bytes)
                 if (sha == lastClipHash) return@withLock
-                if (applied.isEcho(sha, System.currentTimeMillis())) { lastClipHash = sha; return@withLock }
                 val (w, h) = dims(bytes)
                 val ok = try { sendFrame(Msg.clipImgFrame(bytes, fmt, w, h, sha)) } catch (t: Throwable) {
                     AppLog.log(TAG, "$origin frame failed: ${t.javaClass.simpleName}"); false
@@ -633,7 +573,7 @@ object Link {
     }
 
     /** Mark something we just wrote to the phone clipboard as already-synced (echo guard). */
-    fun markSynced(hash: String) { applied.markApplied(hash, System.currentTimeMillis()); lastClipHash = hash }
+    fun markSynced(hash: String) { lastClipHash = hash }
 
     private fun dims(b: ByteArray): Pair<Int, Int> = runCatching {
         val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }

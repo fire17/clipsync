@@ -77,19 +77,6 @@ class WireTest {
         assertEquals(1, asked)
     }
 
-    @Test fun readFrameInSlicesReassemblesExactly() = runBlocking {
-        val big = ByteArray(1_000_003) { (it * 31).toByte() }
-        val small = "{\"type\":\"ping\",\"t\":2}".toByteArray()
-        val base = reader(Wire.encode(big) + Wire.encode(small))
-        val asks = mutableListOf<Int>()
-        val r: suspend (Int) -> ByteArray = { n -> asks += n; base(n) }
-        assertArrayEquals(big, Wire.readFrame(r, slice = 256 * 1024))
-        assertEquals(listOf(4, 262144, 262144, 262144, 213571), asks)
-        asks.clear()
-        assertArrayEquals(small, Wire.readFrame(r, slice = 256 * 1024))
-        assertEquals(listOf(4, small.size), asks)            // small frames: one read, as before
-    }
-
     @Test fun encodeRefusesOversize() {
         try { Wire.encode(ByteArray(Wire.MAX_FRAME_BYTES + 1)); fail("must throw") } catch (_: Wire.FrameTooLarge) {}
         assertTrue(Wire.encode(ByteArray(10)).size == 14)
