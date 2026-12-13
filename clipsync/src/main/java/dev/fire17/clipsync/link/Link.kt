@@ -34,6 +34,7 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -115,6 +116,7 @@ object Link {
     private val linkGen = AtomicInteger(0)
     private val sessionLock = Any()
     private val ladder = Lanes.Ladder()
+    private val dialGate = HandshakeGate(maxInFlight = 2)
     @Volatile private var wake = Channel<Unit>(Channel.CONFLATED)
 
     @Volatile private var lastFrameAt = 0L
@@ -357,6 +359,23 @@ object Link {
 
     private fun caps(): List<String> = if (wantLanes) listOf(Lanes.CAP) else emptyList()
 
+    /**
+     * Hello write / reply (on a connection we own; offline() closes it, which also unblocks the call).
+     * A handshake step with a budget that HOLDS even if the FFI call ignores cancellation (seen on
+     * the emulator: a cold Endpoint.bind + connect took 20.5 s under a 15 s withTimeoutOrNull). The
+     * step runs in its own async; on timeout we stop waiting at once, and a result that still arrives
+     * later is handed to [onLate] (a late connection is closed, never leaked). Exceptions propagate.
+     */
+    private suspend fun <T : Any> bounded(ms: Long, onLate: (T) -> Unit = {}, step: suspend () -> T): T? {
+        val d = scope.async { step() }
+        val r = withTimeoutOrNull(ms) { d.await() }
+        if (r == null) {
+            d.invokeOnCompletion { e -> if (e == null) runCatching { onLate(d.getCompleted()) } }
+            d.cancel()
+        }
+        return r
+    }
+
     private suspend fun dial(node: String): Session {
         val ep = ensureEndpoint()
         val conn = ep.connect(EndpointAddr(EndpointId.fromString(node), null, listOf()), Wire.ALPN)
@@ -408,12 +427,19 @@ object Link {
             return null
         }
         return try {
-            val s = withTimeoutOrNull(Lanes.DIAL_MS) { dial(node) } ?: return offline("dial timeout")
+            // Dial: detached + generation-guarded (a late connection is closed, never adopted), ≤ 2 in flight.
+            val s = when (val r = dialGate.run(scope, Lanes.DIAL_MS, onLate = { late: Session ->
+                AppLog.log(TAG, "an abandoned dial completed late — closed it"); bye(late.conn) }) { dial(node) }) {
+                is HandshakeGate.R.Ok -> r.value
+                HandshakeGate.R.Timeout -> return offline("dial timeout")
+                HandshakeGate.R.Busy -> return offline("2 abandoned dials still pending — not starting a third")
+                HandshakeGate.R.Stale -> return offline("dial superseded")
+            }
             dialed = s
             val tDial = System.currentTimeMillis() - t0
-            withTimeoutOrNull(Lanes.HELLO_WRITE_MS) { writeFrame(s, json(Msg.hello(ownNodeId(), appVersion, caps()))); true }
+            bounded(Lanes.HELLO_WRITE_MS) { writeFrame(s, json(Msg.hello(ownNodeId(), appVersion, caps()))); true }
                 ?: return offline("hello write timeout")
-            val reply = withTimeoutOrNull(Lanes.HELLO_REPLY_MS) { Msg.parse(readFrame(s)) }
+            val reply = bounded(Lanes.HELLO_REPLY_MS) { Msg.parse(readFrame(s)) ?: JSONObject() }
                 ?: return offline("hello reply timeout (dial took $tDial ms)")
             if (!reply.optBoolean("ok")) {
                 bye(s.conn)
@@ -714,6 +740,7 @@ object Link {
     /** No host: close the session and the endpoint. Idempotent. */
     fun park() {
         linkWanted = false
+        dialGate.invalidate()
         linkGen.incrementAndGet()
         supervising = false          // the retired loop's finally will not clear it (generation moved)
         wake.trySend(Unit)
@@ -771,7 +798,10 @@ object Link {
                     }
                     val live = try { connMutex.withLock { connectPinned() } } catch (_: Throwable) { null }
                     if (live == null) {
-                        // first failure redials at once, then 1, 2, 4, 8, 15 s (LANES §6)
+                        // first failure redials at once, then 1, 2, 4, 8, 15 s (LANES §6). Dialing pauses
+                        // while there is no network at all; onAvailable wakes us at once (the same branch
+                        // at the top of the loop), so a restored network never waits out a backoff.
+                        if (!currentNetUp()) { netUp = false; continue }
                         val b = ladder.onDialFailed(screenOn)
                         val n = ladder.fails
                         if (n <= 3 || n % 10 == 0) AppLog.log(TAG, "dial attempt $n failed — retry in ${b / 1000.0}s")
@@ -1024,11 +1054,13 @@ object Link {
                 if (lastNet != null && lastNet != network) needRebind = true
                 lastNet = network
                 lastNetEventAt = System.currentTimeMillis()
+                AppLog.log(TAG, "network available")
                 netUp = true; wake.trySend(Unit)
             }
             override fun onLost(network: Network) {
                 needRebind = true
                 lastNetEventAt = System.currentTimeMillis()
+                AppLog.log(TAG, "network lost")
                 netUp = runCatching { cm.activeNetwork != null }.getOrDefault(false)
             }
         }
