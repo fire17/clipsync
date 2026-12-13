@@ -81,7 +81,12 @@ class SyncService : Service() {
         Link.onRemoteText = { t, fresh -> main.post { if (fresh()) applyText(t) } }
         // The file is written on the link's IO thread (up to 8 MiB, never on main); the clipboard set is posted.
         Link.onRemoteImage = { b, fmt, sha, fresh ->
-            stageImage(b, fmt, sha)?.let { (uri, mime) -> main.post { if (fresh()) applyImage(uri, mime) } }
+            stageImage(b, fmt, sha)?.let { (uri, mime) ->
+                main.post {
+                    if (fresh()) applyImage(uri, mime)
+                    else AppLog.log("svc", "image ${sha.take(8)} staged (history) — a newer Mac item owns the clipboard")
+                }
+            }
         }
         Link.arm()
         applyToggles()
