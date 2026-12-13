@@ -127,6 +127,12 @@ object Link {
     private val applied = EchoGuard()
 
     @Volatile private var netUp = true
+    /** The network was lost or changed since the endpoint was bound: its sockets/relay link are stale. */
+    @Volatile private var needRebind = false
+    @Volatile private var lastNet: Network? = null
+    @Volatile private var lastNetEventAt = 0L
+    @Volatile private var lastRebindAt = 0L
+    private const val REBIND_DEBOUNCE_MS = 1_000L
     private var netCb: ConnectivityManager.NetworkCallback? = null
     @Volatile private var screenOn = true
     private var screenCb: BroadcastReceiver? = null
@@ -241,6 +247,12 @@ object Link {
         val ep = endpoint ?: return null
         endpoint = null
         return Retired(ep)
+    }
+
+    /** A detached endpoint nobody references any more: bounded shutdown, then close. Never holds a lock. */
+    private suspend fun disposeEndpoint(ep: Endpoint) {
+        runCatching { withTimeoutOrNull(ENDPOINT_CLOSE_MS) { ep.shutdown() } }
+        runCatching { ep.close() }
     }
 
     /** Never under connMutex: a blocking FFI shutdown must not wedge every later dial. */
@@ -667,9 +679,11 @@ object Link {
         if (admitted) {
             lastClipHash = sha
             lastInbound = "image $fmt, ${bytes.size / 1024} KB · ${now()}"
-            val ctx = appCtx
-            if (ctx != null && Prefs.applyMac(ctx)) runCatching { onRemoteImage?.invoke(bytes, fmt, sha, freshness(s, seq)) }
         }
+        // Always STAGED (served by InboundImageProvider = "history", spec §4); the clipboard is set only
+        // while it is still the newest item — the service re-checks fresh() right before setPrimaryClip.
+        val ctx = appCtx
+        if (ctx != null && Prefs.applyMac(ctx)) runCatching { onRemoteImage?.invoke(bytes, fmt, sha, freshness(s, seq)) }
         ackLater(s, seq)
     }
 
@@ -734,6 +748,26 @@ object Link {
                     }
                     if (session == null && state != State.OFFLINE && state != State.REJECTED) {
                         setState(State.CONNECTING, "connecting to $peerName…")
+                    }
+                    if (session == null && needRebind) {
+                        // Emulator, relay, 20 s cut: the first dial after the network came back hung its
+                        // whole 15 s on the old endpoint (dead sockets + relay link). A fresh bind dials at
+                        // once. Same node key (ownKey() from prefs): the Mac still knows this phone.
+                        // Debounced: wait until the callbacks are quiet ≥ 1 s, and never rebind twice in 1 s.
+                        val quietFor = System.currentTimeMillis() - lastNetEventAt
+                        if (quietFor < REBIND_DEBOUNCE_MS) delay(REBIND_DEBOUNCE_MS - quietFor)
+                        if (System.currentTimeMillis() - lastRebindAt >= REBIND_DEBOUNCE_MS) {
+                            needRebind = false
+                            lastRebindAt = System.currentTimeMillis()
+                            var retired: Retired? = null
+                            connMutex.withLock { if (session == null) retired = detachEndpoint() }
+                            if (retired != null) {
+                                AppLog.log(TAG, "network changed — rebinding the endpoint (same key)")
+                                // The old endpoint is shut on its own coroutine: a blocking FFI shutdown
+                                // can never stall the supervisor or the next dial (no epMutex held).
+                                scope.launch { disposeEndpoint(retired!!.ep) }
+                            }
+                        }
                     }
                     val live = try { connMutex.withLock { connectPinned() } } catch (_: Throwable) { null }
                     if (live == null) {
@@ -984,9 +1018,19 @@ object Link {
         if (netCb != null) return
         val cm = appCtx?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         netUp = runCatching { cm.activeNetwork != null }.getOrDefault(true)
+        lastNet = runCatching { cm.activeNetwork }.getOrNull()
         val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) { netUp = true; wake.trySend(Unit) }
-            override fun onLost(network: Network) { netUp = runCatching { cm.activeNetwork != null }.getOrDefault(false) }
+            override fun onAvailable(network: Network) {
+                if (lastNet != null && lastNet != network) needRebind = true
+                lastNet = network
+                lastNetEventAt = System.currentTimeMillis()
+                netUp = true; wake.trySend(Unit)
+            }
+            override fun onLost(network: Network) {
+                needRebind = true
+                lastNetEventAt = System.currentTimeMillis()
+                netUp = runCatching { cm.activeNetwork != null }.getOrDefault(false)
+            }
         }
         val ok = runCatching { cm.registerDefaultNetworkCallback(cb); netCb = cb }.isSuccess
         if (!ok) netUp = true
