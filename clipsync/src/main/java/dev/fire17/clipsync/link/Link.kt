@@ -29,6 +29,7 @@ import dev.fire17.clipsync.proto.Crypto
 import dev.fire17.clipsync.proto.ImgFmt
 import dev.fire17.clipsync.proto.Msg
 import dev.fire17.clipsync.proto.PairQr
+import dev.fire17.clipsync.proto.Recompress
 import dev.fire17.clipsync.proto.Wire
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -43,6 +44,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -925,9 +927,11 @@ object Link {
     /**
      * Phone image (clip or screenshot) → Mac. Dedup by full sha256.
      * LANES: the ORIGINAL bytes, raw (no base64, −25%), on their own uni stream (priority −1,
-     * 64 KiB chunks, paced by the Mac's prog frames). PROTOCOL-lanes.md defines recompression for
-     * Mac→phone only (§7), so phone→Mac images are never recompressed here.
-     * Legacy: one base64 clip_img frame on the control stream (0.1.4).
+     * 64 KiB chunks, paced by the Mac's prog frames). 0.2.1: on a lanes session an opaque PNG
+     * ≥ 512 KiB goes as JPEG q85 when that saves ≥ 20% — the Mac's own §7 rule mirrored
+     * (proto/Recompress.kt), decoded off the main thread, one image at a time, heap-guarded. The
+     * header then carries `orig` (the PNG's sha); phone-side dedup stays on the ORIGINAL sha.
+     * Legacy: one base64 clip_img frame on the control stream (0.1.4), original bytes always.
      */
     fun sendImage(bytes: ByteArray, origin: String) {
         if (!paired || bytes.isEmpty()) return
@@ -947,15 +951,16 @@ object Link {
             imgMutex.withLock {
                 val s0 = resolve()
                 val lanes = s0?.lanes == true
-                val payload = bytes
+                val payload = if (lanes) shrink(bytes, origin) else bytes
                 val fmt = ImgFmt.sniff(payload) ?: return@withLock
                 val sha = if (payload === bytes) origSha else Crypto.sha256Hex(payload)
+                val orig = if (payload === bytes) null else Triple(ImgFmt.sniff(bytes) ?: "png", origSha, bytes.size)
                 val (w, h) = dims(payload)
                 val t0 = System.currentTimeMillis()
                 val ok = try {
                     if (s0 != null && lanes && payload.size <= (s0.terms?.imgMax ?: ImgFmt.MAX_BYTES)) {
                         val seq = s0.txSeq.incrementAndGet()
-                        laneOut(s0, Lanes.imgHeader(seq, fmt, sha, w, h, payload.size), payload, seq) ||
+                        laneOut(s0, Lanes.imgHeader(seq, fmt, sha, w, h, payload.size, orig), payload, seq) ||
                             sendFrame { Msg.clipImgFrame(payload, fmt, w, h, sha) }   // spec §8: openUni failed → legacy frame
                     } else {
                         sendFrame { Msg.clipImgFrame(payload, fmt, w, h, sha) }
@@ -968,13 +973,30 @@ object Link {
                     val line = "$fmt ${w}x$h, ${payload.size / 1024} KB · ${now()}"
                     if (origin == "screenshot") lastShotSent = line else lastClipSent = "image $line"
                     AppLog.log(TAG, "$origin sent ($fmt ${w}x$h, ${payload.size} B, " +
-                        "sha ${sha.take(8)}, ${System.currentTimeMillis() - t0} ms${if (lanes) ", lane" else ""})")
+                        "sha ${sha.take(8)}, ${System.currentTimeMillis() - t0} ms${if (lanes) ", lane" else ""}" +
+                        "${if (orig != null) ", orig png ${orig.third} B sha ${origSha.take(8)}" else ""})")
                 } else {
                     AppLog.log(TAG, "$origin NOT sent — link down")
                 }
                 runCatching { onStateChanged?.invoke() }
             }
         }
+    }
+
+    /**
+     * The 0.2.1 recompress step: CPU work on Dispatchers.Default (never the main thread), called
+     * under imgMutex so at most one decoded bitmap exists. Any failure → the original bytes.
+     */
+    private suspend fun shrink(bytes: ByteArray, origin: String): ByteArray {
+        if (bytes.size < Recompress.MIN_BYTES) return bytes
+        val t0 = System.currentTimeMillis()
+        val out = withContext(Dispatchers.Default) {
+            runCatching { Recompress.maybe(bytes, BitmapCodec, BitmapCodec.freeHeap()) }
+                .getOrElse { Recompress.Out(bytes, false, "error ${it.javaClass.simpleName}") }
+        }
+        AppLog.log(TAG, "$origin recompress: ${if (out.recompressed) "yes" else "no"} — ${out.why} " +
+            "(${System.currentTimeMillis() - t0} ms)")
+        return out.payload
     }
 
     /**

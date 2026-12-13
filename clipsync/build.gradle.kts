@@ -22,7 +22,7 @@ val runNumber: Int = providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.
 
 // versionName is the human release, bumped BY HAND per release (it used to be "0.1.$runNumber", which tied the
 // release name to the CI counter). The build number is versionCode.
-val appVersionName = "0.2.0"
+val appVersionName = "0.2.1"
 
 android {
     namespace = "dev.fire17.clipsync"

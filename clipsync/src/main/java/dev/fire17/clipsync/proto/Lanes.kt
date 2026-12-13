@@ -99,10 +99,22 @@ object Lanes {
     /** `[u32 BE header_len][header JSON]` — the head of a lane; the raw payload follows. */
     fun encodeHead(hdr: JSONObject): ByteArray = Wire.encode(hdr.toString().toByteArray(Charsets.UTF_8))
 
-    fun imgHeader(seq: Int, fmt: String, sha: String, w: Int, h: Int, bytes: Int): JSONObject {
+    /**
+     * Image lane header. [orig] = (fmt, sha256, bytes) of the original when the payload was
+     * recompressed — the same additive `orig` object the Mac sends (§3). The v3 Mac reads only
+     * `type/seq/bytes/sha256/fmt` from a phone header and ignores unknown keys, so it is
+     * informational there (logs/forward compat); dedup on both sides keys on what each side holds.
+     */
+    fun imgHeader(seq: Int, fmt: String, sha: String, w: Int, h: Int, bytes: Int,
+                  orig: Triple<String, String, Int>? = null): JSONObject {
         require(ImgFmt.validFmt(fmt)) { "bad fmt" }
-        return JSONObject().put("type", "img").put("v", 1).put("seq", seq).put("fmt", fmt)
+        val o = JSONObject().put("type", "img").put("v", 1).put("seq", seq).put("fmt", fmt)
             .put("sha256", sha).put("w", maxOf(w, 0)).put("h", maxOf(h, 0)).put("bytes", bytes)
+        if (orig != null) {
+            require(ImgFmt.validFmt(orig.first)) { "bad orig fmt" }
+            o.put("orig", JSONObject().put("fmt", orig.first).put("sha256", orig.second).put("bytes", orig.third))
+        }
+        return o
     }
 
     fun textHeader(seq: Int, sha: String, bytes: Int): JSONObject =
