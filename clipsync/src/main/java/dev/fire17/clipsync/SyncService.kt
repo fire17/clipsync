@@ -76,9 +76,13 @@ class SyncService : Service() {
         }
         running = true
         Link.onStateChanged = { main.removeCallbacks(repaint); main.postDelayed(repaint, 300) }
-        Link.onRemoteText = { t -> main.post { applyText(t) } }
+        // LANES §4 latest-wins: `fresh()` is re-checked on main right before setPrimaryClip, so an item
+        // overtaken by a newer one (e.g. a big image finishing after a text) never overwrites it.
+        Link.onRemoteText = { t, fresh -> main.post { if (fresh()) applyText(t) } }
         // The file is written on the link's IO thread (up to 8 MiB, never on main); the clipboard set is posted.
-        Link.onRemoteImage = { b, fmt, sha -> stageImage(b, fmt, sha)?.let { (uri, mime) -> main.post { applyImage(uri, mime) } } }
+        Link.onRemoteImage = { b, fmt, sha, fresh ->
+            stageImage(b, fmt, sha)?.let { (uri, mime) -> main.post { if (fresh()) applyImage(uri, mime) } }
+        }
         Link.arm()
         applyToggles()
         AppLog.log("svc", "running")

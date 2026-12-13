@@ -12,14 +12,22 @@ object Msg {
     const val MAX_CLIP_CHARS = 1_000_000
 
     /** First frame of a pairing session. Carries the one-time secret; never logged. */
-    fun auth(secret: String, ownNodeId: String, appVersion: String): JSONObject = JSONObject()
-        .put("v", 1).put("auth", secret).put("who", ownNodeId)
-        .put("app_version", appVersion).put("app_version_code", APP_VERSION_CODE)
+    fun auth(secret: String, ownNodeId: String, appVersion: String, caps: List<String> = emptyList()): JSONObject =
+        withCaps(JSONObject()
+            .put("v", 1).put("auth", secret).put("who", ownNodeId)
+            .put("app_version", appVersion).put("app_version_code", APP_VERSION_CODE), caps)
 
     /** First frame of every later session. */
-    fun hello(ownNodeId: String, appVersion: String): JSONObject = JSONObject()
-        .put("v", 1).put("hello", ownNodeId)
-        .put("app_version", appVersion).put("app_version_code", APP_VERSION_CODE)
+    fun hello(ownNodeId: String, appVersion: String, caps: List<String> = emptyList()): JSONObject =
+        withCaps(JSONObject()
+            .put("v", 1).put("hello", ownNodeId)
+            .put("app_version", appVersion).put("app_version_code", APP_VERSION_CODE), caps)
+
+    /** LANES v1 §1: `"caps":["lanes"]` on the first frame (hello OR auth). Empty = the v2 frame, byte for byte. */
+    private fun withCaps(o: JSONObject, caps: List<String>): JSONObject {
+        if (caps.isNotEmpty()) o.put("caps", org.json.JSONArray(caps))
+        return o
+    }
 
     fun ping(t: Long): JSONObject = JSONObject().put("type", "ping").put("t", t)
 
@@ -29,7 +37,9 @@ object Msg {
     /** Answer to the legacy `{"t":"ping"}`. */
     fun legacyPong(): JSONObject = JSONObject().put("t", "pong")
 
-    fun clip(text: String): JSONObject = JSONObject().put("t", "clip").put("text", text)
+    /** `{"t":"clip","text":…}`; lanes sessions add the per-connection `seq` (LANES §4). */
+    fun clip(text: String, seq: Int? = null): JSONObject =
+        JSONObject().put("t", "clip").put("text", text).also { if (seq != null) it.put("seq", seq) }
 
     /** Should a phone text clip be sent at all (before dedup)? */
     fun textSendable(text: String?, sensitive: Boolean): Boolean =
