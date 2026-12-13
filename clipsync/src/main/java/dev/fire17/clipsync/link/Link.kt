@@ -1019,7 +1019,7 @@ object Link {
             while (off < payload.size) {
                 if (s.closed) throw IllegalStateException("session closed")
                 val now = System.currentTimeMillis()
-                if (!unpaced && !s.window.sawProg(seq) && off > 0 && now - start > Lanes.NO_PROG_UNPACED_MS) {
+                if (!unpaced && s.window.unpaced(seq, off.toLong(), now - start)) {
                     unpaced = true
                     AppLog.log(TAG, "lane seq $seq: no prog from the Mac in ${Lanes.NO_PROG_UNPACED_MS / 1000}s — unpaced")
                 }

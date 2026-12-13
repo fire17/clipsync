@@ -26,8 +26,13 @@ object Lanes {
     /** A lane that moved no byte this long is reset alone; the link stays (§6). */
     const val LANE_STALL_MS = 30_000L
 
-    /** Sender: a receiver that never sends prog (an early build) — go unpaced after this (§3.1). */
-    const val NO_PROG_UNPACED_MS = 3_000L
+    /**
+     * Sender: a receiver that never sends prog (an early build) — go unpaced after this (§3.1).
+     * 10 s, not 3 s (0.2.1): on a throttled relay with 260–430 ms RTT the first 32 KiB + its prog
+     * took > 3 s once (rig 05:58:56), and the lane dumped the rest unpaced. Applies only while NO
+     * prog has been seen on the connection — see [SendWindow.unpaced].
+     */
+    const val NO_PROG_UNPACED_MS = 10_000L
 
     // ---- handshake budgets (§6 "Handshake timeouts"): separate, never folded into one ----
     const val DIAL_MS = 15_000L
@@ -228,9 +233,12 @@ object Lanes {
         private var lastSeq = -1
         private var lastGot = 0L
         private val got = HashMap<Int, Long>()
+        /** Any prog ever seen on this connection (the Mac's `link.prog_seen`); never reset by [forget]. */
+        private var progSeen = false
 
         @Synchronized
         fun onProg(seq: Int, g: Long, nowMs: Long) {
+            progSeen = true
             if (g <= (got[seq] ?: 0L)) return
             if (lastSeq == seq && nowMs - lastAt > 50L) {
                 val inst = (g - lastGot) * 1000.0 / (nowMs - lastAt)
@@ -242,6 +250,17 @@ object Lanes {
 
         @Synchronized fun gotOf(seq: Int): Long = got[seq] ?: 0L
         @Synchronized fun sawProg(seq: Int): Boolean = got.containsKey(seq)
+        @Synchronized fun progSeen(): Boolean = progSeen
+
+        /**
+         * Per-CONNECTION pacing decision (same rule as the Mac's `prog_seen`): once the receiver
+         * has sent any prog on this connection it is a prog-sending build, so a lane NEVER goes
+         * unpaced — a slow prog only shrinks the window. Only a connection that has never shown a
+         * prog falls back, after [graceMs] with bytes in flight and still no prog for [seq].
+         */
+        @Synchronized
+        fun unpaced(seq: Int, sentBytes: Long, elapsedMs: Long, graceMs: Long = NO_PROG_UNPACED_MS): Boolean =
+            !progSeen && !got.containsKey(seq) && sentBytes > 0L && elapsedMs > graceMs
         @Synchronized fun forget(seq: Int) { got.remove(seq) }
 
         @Synchronized

@@ -197,6 +197,27 @@ class LanesTest {
         assertTrue(w.sawProg(2)); w.forget(2); assertFalse(w.sawProg(2))
     }
 
+    @Test fun unpacedOnlyOnAConnectionThatNeverSentProg() {
+        val w = Lanes.SendWindow()
+        assertEquals(10_000L, Lanes.NO_PROG_UNPACED_MS)
+        // fresh connection, first lane: no fallback inside the 10 s grace (the 3 s rig miss)
+        assertFalse("nothing sent yet", w.unpaced(1, 0L, 60_000L))
+        assertFalse("3.5 s without prog is still paced", w.unpaced(1, 65_536L, 3_500L))
+        assertFalse(w.unpaced(1, 65_536L, 10_000L))
+        assertTrue("> grace and never any prog → early build, unpaced", w.unpaced(1, 65_536L, 10_001L))
+        // the first prog arrives late: from now on this CONNECTION never goes unpaced
+        w.onProg(1, 32_768L, 11_000L)
+        assertTrue(w.progSeen())
+        assertFalse(w.unpaced(1, 200_000L, 60_000L))
+        w.forget(1)
+        assertTrue("progSeen survives forget(seq)", w.progSeen())
+        assertFalse("next lane: slow prog only shrinks the window", w.unpaced(2, 65_536L, 120_000L))
+        // a stale/duplicate prog still counts as proof the receiver speaks prog
+        val w2 = Lanes.SendWindow()
+        w2.onProg(5, 0L, 0L)
+        assertTrue(w2.progSeen()); assertFalse(w2.unpaced(6, 65_536L, 60_000L))
+    }
+
     // ------------------------------------------------------------ apply rule (§4)
 
     @Test fun latestWins() {
