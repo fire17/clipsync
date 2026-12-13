@@ -99,6 +99,8 @@ object Link {
     @Volatile private var sessionSince = 0L
     @Volatile private var lastSessionLifeMs = -1L
     @Volatile private var lastClipHash: String? = null
+    /** What we applied FROM the Mac: never sent back, even if lastClipHash moved on meanwhile. */
+    private val applied = EchoGuard()
 
     @Volatile private var netUp = true
     private var netCb: ConnectivityManager.NetworkCallback? = null
@@ -255,6 +257,7 @@ object Link {
             val name = reply.optString("name", "computer")
             prefs!!.edit().putString(K_PEER, qr.node).putString(K_PEER_NAME, name).commit()
             lastClipHash = null
+            applied.clear()
             lastSessionLifeMs = -1L
             AppLog.log(TAG, "paired with $name (node ${qr.node.take(8)}…)")
             // Proven: swap in. The Mac continues on this same stream (no re-hello).
@@ -378,7 +381,9 @@ object Link {
         if (txt.length > Msg.MAX_CLIP_CHARS) { AppLog.log(TAG, "inbound clip over the text cap — ignored"); return }
         if (txt.isEmpty()) return
         // Already-synced: this is what stops it bouncing straight back out (protocol §6.2).
-        lastClipHash = Crypto.clipKey(txt)
+        val h = Crypto.clipKey(txt)
+        applied.markApplied(h, System.currentTimeMillis())
+        lastClipHash = h
         lastInbound = "text, ${txt.length} chars · ${now()}"
         if (Prefs.applyMac(appCtx ?: return)) runCatching { onRemoteText?.invoke(txt) }
     }
@@ -393,6 +398,7 @@ object Link {
         if (bytes.isEmpty() || bytes.size > ImgFmt.MAX_BYTES) return
         val real = Crypto.sha256Hex(bytes)
         if (real != declared) { AppLog.log(TAG, "inbound image sha mismatch — dropped"); return }
+        applied.markApplied(real, System.currentTimeMillis())
         lastClipHash = real
         lastInbound = "image $fmt, ${bytes.size / 1024} KB · ${now()}"
         if (Prefs.applyMac(appCtx ?: return)) runCatching { onRemoteImage?.invoke(bytes, fmt, real) }
@@ -533,6 +539,7 @@ object Link {
             clipMutex.withLock {
                 val h = Crypto.clipKey(text)
                 if (h == lastClipHash) return@withLock
+                if (applied.isEcho(h, System.currentTimeMillis())) { lastClipHash = h; return@withLock }   // our own Mac apply
                 val ok = try { sendFrame(json(Msg.clip(text))) } catch (_: Throwable) { false }
                 if (ok) {
                     lastClipHash = h
@@ -555,6 +562,7 @@ object Link {
             clipMutex.withLock {
                 val sha = Crypto.sha256Hex(bytes)
                 if (sha == lastClipHash) return@withLock
+                if (applied.isEcho(sha, System.currentTimeMillis())) { lastClipHash = sha; return@withLock }
                 val (w, h) = dims(bytes)
                 val ok = try { sendFrame(Msg.clipImgFrame(bytes, fmt, w, h, sha)) } catch (t: Throwable) {
                     AppLog.log(TAG, "$origin frame failed: ${t.javaClass.simpleName}"); false
@@ -573,7 +581,7 @@ object Link {
     }
 
     /** Mark something we just wrote to the phone clipboard as already-synced (echo guard). */
-    fun markSynced(hash: String) { lastClipHash = hash }
+    fun markSynced(hash: String) { applied.markApplied(hash, System.currentTimeMillis()); lastClipHash = hash }
 
     private fun dims(b: ByteArray): Pair<Int, Int> = runCatching {
         val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
